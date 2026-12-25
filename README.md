@@ -17,6 +17,17 @@ A lightweight Rust keyboard switcher for Arch Linux / Hyprland (Wayland) support
 
 ## Install on Arch Linux
 
+### Option A: Build with `makepkg` (Pacman package)
+
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+*(Note: when publishing to AUR after pushing the `v0.1.0` tag, replace `SKIP` in `packaging/arch/PKGBUILD` by running `updpkgsums`.)*
+
+### Option B: Install directly with Cargo
+
 Make sure `libxkbcommon`, `wayland`, and a Sinhala Unicode font are installed:
 
 ```bash

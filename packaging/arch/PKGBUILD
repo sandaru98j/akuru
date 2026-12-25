@@ -1,0 +1,44 @@
+# Maintainer: sandaru98j <sandaru98j@gmail.com>
+pkgname=akuru
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight multi-language Wayland keyboard switcher (EN, Sinhala Smart Wijesekara, DE, ES)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/sandaru98j/akuru"
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
+makedepends=('cargo')
+optdepends=(
+    'noto-fonts: Sinhala Unicode font rendering'
+    'hyprland: Wayland compositor supporting zwp_input_method_v2'
+    'waybar: live layout indicator bar module'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release --all-features
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen --all-features
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm0755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+    install -Dm0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
