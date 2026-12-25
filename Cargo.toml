@@ -1,0 +1,9 @@
+[package]
+name = "akuru"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight Rust keyboard switcher for Arch Linux/Wayland supporting English, Sinhala (Smart Wijesekara), German, and Spanish via a single Super+Space toggle."
+license = "GPL-3.0-or-later"
+repository = "https://github.com/sandaru98j/akuru"
+
+[dependencies]
