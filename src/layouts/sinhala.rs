@@ -15,6 +15,8 @@ use crate::{Action, Key, KeyEvent, Modifiers};
 const ZWJ: char = '\u{200D}';
 const ZWNJ: char = '\u{200C}';
 const AL_LAKUNA: char = '්'; // U+0DCA
+/// Maximum conjunct consonants chained in a single syllable cluster (bounds preedit size).
+const MAX_CONJUNCTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPrefix {
@@ -300,7 +302,7 @@ impl Syllable {
                 self.vowel = Some('ො');
                 true
             }
-            (Some('ො'), AL_LAKUNA) => {
+            (Some('ො'), AL_LAKUNA) | (Some('ේ'), 'ා') => {
                 self.vowel = Some('ෝ');
                 true
             }
@@ -582,8 +584,17 @@ impl SinhalaProcessor {
                 if let State::Syllable(syl) = &mut self.state
                     && let Some(kind) = syl.pending_join.take()
                 {
-                    syl.conjuncts.push((kind, c));
-                    return Action::preedit_only(syl.render());
+                    if syl.conjuncts.len() < MAX_CONJUNCTS {
+                        syl.conjuncts.push((kind, c));
+                        return Action::preedit_only(syl.render());
+                    }
+                    // Cluster cap reached: commit previous cluster and start fresh.
+                    let commit = self.take_flushed();
+                    self.state = State::Syllable(Syllable::new(c, false, PendingPrefix::None));
+                    return Action::commit_and_preedit(
+                        commit.unwrap_or_default(),
+                        self.state.render(),
+                    );
                 }
 
                 // Consume pending Kombuwa / Repaya prefix if present; otherwise flush previous cluster.
@@ -656,9 +667,14 @@ impl SinhalaProcessor {
                 if let State::Syllable(syl) = &mut self.state
                     && syl.medial.is_none()
                     && syl.pending_join.is_none()
-                    && (syl.vowel.is_none() || syl.from_kombuwa_prefix)
+                    && (syl.vowel.is_none()
+                        || syl.vowel == Some(AL_LAKUNA)
+                        || syl.from_kombuwa_prefix)
                 {
-                    // Allow rakaransaya before or while kombuwa/double-kombuwa is held.
+                    // Absorb redundant al-lakuna (e.g. `l` + `a` + `` ` `` -> `ක්‍ර`).
+                    if syl.vowel == Some(AL_LAKUNA) {
+                        syl.vowel = None;
+                    }
                     syl.medial = Some(Medial::Rakaransaya);
                     return Action::preedit_only(syl.render());
                 }
@@ -673,8 +689,13 @@ impl SinhalaProcessor {
                 if let State::Syllable(syl) = &mut self.state
                     && syl.medial.is_none()
                     && syl.pending_join.is_none()
-                    && (syl.vowel.is_none() || syl.from_kombuwa_prefix)
+                    && (syl.vowel.is_none()
+                        || syl.vowel == Some(AL_LAKUNA)
+                        || syl.from_kombuwa_prefix)
                 {
+                    if syl.vowel == Some(AL_LAKUNA) {
+                        syl.vowel = None;
+                    }
                     syl.medial = Some(Medial::Yansaya);
                     return Action::preedit_only(syl.render());
                 }
@@ -934,5 +955,26 @@ mod tests {
             Action::FlushAndPassThrough("ක".to_string())
         );
         assert_eq!(engine.preedit(), "");
+    }
+
+    #[test]
+    fn forgiving_halant_before_medial_and_reversed_o_sign() {
+        // Accidental al-lakuna before rakaransaya/yansaya should not double-halant
+        assert_eq!(si("la`"), "ක්\u{200D}ර");
+        assert_eq!(si("laH"), "ක්\u{200D}ය");
+        // Reversed `f l a d` still composes `කෝ`
+        assert_eq!(si("flad"), "කෝ");
+    }
+
+    #[test]
+    fn conjunct_chain_is_bounded() {
+        let mut engine = Engine::with_layout(Layout::Sinhala);
+        let mut input = String::from("l");
+        for _ in 0..40 {
+            input.push_str("\\l");
+        }
+        let out = engine.convert_str(&input);
+        assert!(out.contains('ක'));
+        assert!(engine.preedit().is_empty());
     }
 }

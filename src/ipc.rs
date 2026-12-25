@@ -7,9 +7,10 @@
 //! - `watch`         -> stay connected and push Waybar JSON on every layout change
 
 use std::env;
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, Permissions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -17,7 +18,15 @@ use std::time::Duration;
 
 use crate::Layout;
 
+/// Maximum bytes read from a single IPC command line (prevents local memory DoS).
+const MAX_IPC_LINE_BYTES: u64 = 256;
+/// Maximum concurrent `watch` subscribers (prevents local FD exhaustion).
+const MAX_SUBSCRIBERS: usize = 32;
+
 /// Resolve the runtime Unix socket path (`$XDG_RUNTIME_DIR/akuru.sock`).
+///
+/// If `$XDG_RUNTIME_DIR` is unset, falls back to a private per-user directory
+/// `/tmp/akuru-<uid>/akuru.sock` instead of placing a socket directly in `/tmp`.
 pub fn socket_path() -> PathBuf {
     if let Ok(dir) = env::var("XDG_RUNTIME_DIR")
         && !dir.is_empty()
@@ -25,7 +34,7 @@ pub fn socket_path() -> PathBuf {
         return PathBuf::from(dir).join("akuru.sock");
     }
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/akuru-{uid}.sock"))
+    PathBuf::from(format!("/tmp/akuru-{uid}/akuru.sock"))
 }
 
 /// Command received from an IPC client.
@@ -45,27 +54,57 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Bind the IPC listener at `path`, removing any stale socket file first.
+    /// Bind the IPC listener at `path` with strict `0600` socket permissions.
     pub fn bind(path: PathBuf) -> io::Result<Self> {
-        if path.exists() {
-            // Check whether another akuru daemon is already actively listening.
-            if UnixStream::connect(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "akuru daemon is already running on {}",
-                        path.display()
-                    ),
-                ));
-            }
-            let _ = fs::remove_file(&path);
-        }
+        let uid = unsafe { libc::geteuid() };
 
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            } else {
+                // Reject parent directories owned by another user (unless it's a sticky shared
+                // dir like /tmp during unit tests).
+                let meta = fs::symlink_metadata(parent)?;
+                let mode = meta.permissions().mode();
+                let is_sticky_dir = meta.is_dir() && (mode & 0o1000) != 0;
+                if !meta.is_dir() || (meta.uid() != uid && !is_sticky_dir) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("unsafe IPC parent directory: {}", parent.display()),
+                    ));
+                }
+            }
+        }
+
+        // Only inspect/remove an existing entry if it is actually a Unix socket (never follow symlinks).
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to overwrite non-socket file at {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                if UnixStream::connect(&path).is_ok() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("akuru daemon is already running on {}", path.display()),
+                    ));
+                }
+                fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
 
         let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             path,
@@ -79,8 +118,6 @@ impl IpcServer {
     }
 
     /// Accept all currently queued connections and invoke `on_request` for each.
-    ///
-    /// `on_request` receives `(request)` and returns `(current_layout, Option<error>)`.
     pub fn accept_pending<F>(&mut self, mut on_request: F)
     where
         F: FnMut(IpcRequest) -> Result<Layout, String>,
@@ -108,8 +145,8 @@ impl IpcServer {
 
         let mut line = String::new();
         {
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() {
+            let mut limited = BufReader::new(&stream).take(MAX_IPC_LINE_BYTES);
+            if limited.read_line(&mut line).is_err() {
                 return;
             }
         }
@@ -129,6 +166,14 @@ impl IpcServer {
 
         match req {
             Ok(IpcRequest::Watch) => {
+                if self.subscribers.len() >= MAX_SUBSCRIBERS {
+                    // Prune any dead subscribers before rejecting.
+                    self.subscribers.retain(|s| s.peer_addr().is_ok());
+                }
+                if self.subscribers.len() >= MAX_SUBSCRIBERS {
+                    let _ = stream.write_all(b"error: too many watch subscribers\n");
+                    return;
+                }
                 if let Ok(layout) = on_request(IpcRequest::Watch) {
                     let payload = format!("{}\n", layout.waybar_json());
                     if stream.write_all(payload.as_bytes()).is_ok() {
@@ -166,7 +211,11 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -179,7 +228,7 @@ pub fn send_command(path: &Path, command: &str) -> io::Result<String> {
     stream.flush()?;
 
     let mut response = String::new();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream).take(4096);
     reader.read_line(&mut response)?;
     Ok(response.trim_end().to_string())
 }
@@ -240,6 +289,24 @@ mod tests {
     }
 
     #[test]
+    fn ipc_socket_has_0600_permissions_and_rejects_regular_files() {
+        let path = temp_sock();
+        {
+            let _server = IpcServer::bind(path.clone()).expect("bind test socket");
+            let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(!path.exists(), "socket should be cleaned up on drop");
+
+        // Regular file at target path must NOT be overwritten
+        fs::write(&path, b"do not delete").unwrap();
+        let err = IpcServer::bind(path.clone()).err().expect("must fail on regular file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"do not delete");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn ipc_toggle_set_status_and_watch_broadcast() {
         let path = temp_sock();
         let mut server = IpcServer::bind(path.clone()).expect("bind test socket");
@@ -261,7 +328,6 @@ mod tests {
             lines
         });
 
-        // Give client a moment to connect, then accept on server
         for _ in 0..20 {
             server.accept_pending(|req| {
                 match req {
@@ -278,7 +344,6 @@ mod tests {
         }
         assert_eq!(server.subscribers.len(), 1);
 
-        // Send a toggle command from another thread
         let toggle_path = path.clone();
         let toggler = thread::spawn(move || send_command(&toggle_path, "toggle").unwrap());
 

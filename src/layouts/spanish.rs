@@ -73,6 +73,15 @@ pub struct SpanishProcessor {
 }
 
 impl SpanishProcessor {
+    fn dead_key_for(ch: char) -> Option<DeadKey> {
+        match ch {
+            '\'' => Some(DeadKey::Acute),
+            '~' => Some(DeadKey::Tilde),
+            '"' => Some(DeadKey::Diaeresis),
+            _ => None,
+        }
+    }
+
     fn map_altgr(ch: char) -> Option<&'static str> {
         match ch {
             'a' => Some("á"),
@@ -140,23 +149,27 @@ impl LayoutProcessor for SpanishProcessor {
                     if let Some(composed) = dead.combine(ch) {
                         return Action::commit_only(composed);
                     }
-                    // If the user hits another dead key after an uncombined one, emit the first literally.
+                    // If the next key is a different dead key (e.g. `"` followed by `'a` -> `"á`),
+                    // commit the first literally and start composing the second.
+                    if !event.mods.altgr
+                        && let Some(next_dead) = Self::dead_key_for(ch)
+                    {
+                        self.dead = Some(next_dead);
+                        return Action::commit_and_preedit(
+                            dead.literal().to_string(),
+                            next_dead.preview(),
+                        );
+                    }
                     let mut out = dead.literal().to_string();
                     out.push(ch);
                     return Action::commit_only(out);
                 }
 
-                if !event.mods.altgr {
-                    let next_dead = match ch {
-                        '\'' => Some(DeadKey::Acute),
-                        '~' => Some(DeadKey::Tilde),
-                        '"' => Some(DeadKey::Diaeresis),
-                        _ => None,
-                    };
-                    if let Some(d) = next_dead {
-                        self.dead = Some(d);
-                        return Action::preedit_only(d.preview());
-                    }
+                if !event.mods.altgr
+                    && let Some(d) = Self::dead_key_for(ch)
+                {
+                    self.dead = Some(d);
+                    return Action::preedit_only(d.preview());
                 }
 
                 Action::PassThrough
@@ -232,5 +245,12 @@ mod tests {
             KeyEvent::char('n'),
         ];
         assert_eq!(engine.convert_events(&events), "n");
+    }
+
+    #[test]
+    fn adjacent_different_dead_keys_preserve_quotes_and_compose() {
+        let mut engine = Engine::with_layout(Layout::Spanish);
+        assert_eq!(engine.convert_str("\"'arbol\""), "\"árbol\"");
+        assert_eq!(engine.convert_str("'~n"), "'ñ");
     }
 }

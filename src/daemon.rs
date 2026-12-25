@@ -33,6 +33,8 @@ use crate::{Action, Engine, Key, KeyEvent, Layout, Modifiers};
 // Standard Linux evdev keycodes for Left Alt and Right Alt (AltGr).
 const EVDEV_KEY_LEFTALT: u32 = 56;
 const EVDEV_KEY_RIGHTALT: u32 = 100;
+/// Sanity cap for Wayland XKB keymap buffers (16 MiB).
+const MAX_KEYMAP_BYTES: u32 = 16 * 1024 * 1024;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -140,50 +142,36 @@ impl DaemonState {
             im.commit_string(text);
         }
         let p = preedit.unwrap_or_default();
-        let cursor = p.len() as i32;
+        let cursor = i32::try_from(p.len()).unwrap_or(i32::MAX);
         im.set_preedit_string(p, cursor, cursor);
         im.commit(self.serial);
     }
 
     fn handle_ipc_requests(&mut self, qh: &QueueHandle<Self>) {
-        let mut requests = Vec::new();
-        let current = self.engine.active;
-
-        // First accept connections and respond immediately with the resulting layout.
-        let mut next_layout = current;
-        let mut layout_changed = false;
+        let before = self.engine.active;
         let mut flushed: Option<String> = None;
 
-        self.ipc.accept_pending(|req| {
-            requests.push(req.clone());
-            match req {
-                IpcRequest::Toggle => {
-                    let (layout, f) = self.engine.cycle_layout();
-                    if let Some(text) = f {
-                        flushed.get_or_insert_with(String::new).push_str(&text);
-                    }
-                    next_layout = layout;
-                    layout_changed = true;
-                    Ok(layout)
+        self.ipc.accept_pending(|req| match req {
+            IpcRequest::Toggle => {
+                let (layout, f) = self.engine.cycle_layout();
+                if let Some(text) = f {
+                    flushed.get_or_insert_with(String::new).push_str(&text);
                 }
-                IpcRequest::Set(target) => {
-                    if let Some(text) = self.engine.set_layout(target) {
-                        flushed.get_or_insert_with(String::new).push_str(&text);
-                    }
-                    if target != next_layout {
-                        next_layout = target;
-                        layout_changed = true;
-                    }
-                    Ok(target)
-                }
-                IpcRequest::Status | IpcRequest::Watch => Ok(self.engine.active),
+                Ok(layout)
             }
+            IpcRequest::Set(target) => {
+                if let Some(text) = self.engine.set_layout(target) {
+                    flushed.get_or_insert_with(String::new).push_str(&text);
+                }
+                Ok(target)
+            }
+            IpcRequest::Status | IpcRequest::Watch => Ok(self.engine.active),
         });
 
         if flushed.is_some() {
             self.commit_im(flushed, None);
         }
-        if layout_changed {
+        if self.engine.active != before {
             self.sync_keyboard_grab(qh);
             self.ipc.broadcast(self.engine.active);
         }
@@ -487,7 +475,10 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for DaemonState {
                 if let Some(vk) = &state.virtual_keyboard {
                     vk.keymap(raw_format, fd.as_fd(), size);
                 }
-                if matches!(format, WEnum::Value(KeymapFormat::XkbV1)) {
+                if matches!(format, WEnum::Value(KeymapFormat::XkbV1))
+                    && size > 0
+                    && size <= MAX_KEYMAP_BYTES
+                {
                     let parsed = unsafe {
                         xkb::Keymap::new_from_fd(
                             &state.xkb_context,
