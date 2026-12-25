@@ -4,6 +4,8 @@
 //! machines power CLI tests today and a `zwp_input_method_v2` Wayland daemon
 //! (Hyprland) in Phase 3.
 
+pub mod daemon;
+pub mod ipc;
 pub mod layouts;
 
 use std::fmt;
@@ -45,7 +47,7 @@ impl Layout {
         }
     }
 
-    /// Short ASCII code for CLI flags and IPC.
+    /// Short ASCII code for CLI flags, Waybar CSS class, and IPC.
     pub fn code(self) -> &'static str {
         match self {
             Layout::English => "en",
@@ -53,6 +55,27 @@ impl Layout {
             Layout::German => "de",
             Layout::Spanish => "es",
         }
+    }
+
+    /// Human-readable description for Waybar tooltips.
+    pub fn description(self) -> &'static str {
+        match self {
+            Layout::English => "English (US)",
+            Layout::Sinhala => "Sinhala (Smart Wijesekara)",
+            Layout::German => "German (US + AltGr)",
+            Layout::Spanish => "Spanish (US + AltGr)",
+        }
+    }
+
+    /// Single-line JSON object formatted for Waybar `custom` modules (`return-type: json`).
+    pub fn waybar_json(self) -> String {
+        format!(
+            r#"{{"text":"{}","alt":"{}","tooltip":"akuru: {}\nSuper+Space or click to switch","class":"{}"}}"#,
+            self.label(),
+            self.code(),
+            self.description(),
+            self.code()
+        )
     }
 }
 
@@ -82,6 +105,7 @@ impl FromStr for Layout {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub shift: bool,
+    pub alt: bool,
     pub altgr: bool,
     pub ctrl: bool,
     pub super_key: bool,
@@ -175,6 +199,7 @@ impl KeyEvent {
         self.key == Key::Space
             && self.mods.super_key
             && !self.mods.ctrl
+            && !self.mods.alt
             && !self.mods.altgr
     }
 }
@@ -273,8 +298,8 @@ impl Engine {
             return Action::LayoutChanged { layout, commit };
         }
 
-        // Never hijack application shortcuts like Ctrl+C / Super+Q; flush preedit first.
-        if event.mods.ctrl || event.mods.super_key {
+        // Never hijack application shortcuts like Ctrl+C, Alt+Tab, or Super+Q; flush preedit first.
+        if event.mods.ctrl || event.mods.alt || event.mods.super_key {
             return match self.flush() {
                 Some(text) => Action::FlushAndPassThrough(text),
                 None => Action::PassThrough,

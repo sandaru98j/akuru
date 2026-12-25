@@ -7,3 +7,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sandaru98j/akuru"
 
 [dependencies]
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = { version = "0.8", features = ["wayland"] }
